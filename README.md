@@ -459,6 +459,28 @@ the user presses Back and pastes it into the sign-in page.
 Set `MCP_OAUTH_ENABLED=false` to turn all of this off; the header, PAT and
 in-session login paths keep working either way.
 
+> **Known issue (to fix later): a connector stops working after its token goes stale.**
+> Using the MCP server on its own works: in-session login, PATs and the
+> `Authorization` header are all fine. The problem only appears when an app
+> connected through OAuth (e.g. claude.ai) is combined with an in-session login
+> (`brainkb_globus_login` / `brainkb_finish_login`, as the BrainKB skills do):
+>
+> - The connector's token *is* a usermanagement refresh token. It has a fixed
+>   12h life (`USERMANAGEMENT_REFRESH_TOKEN_TTL_MIN`), and `exchange_refresh_token`
+>   in `oauth_server.py` only re-wraps that same token, so it never gets a new one.
+> - Once that token expires (or the usermanagement signing key changes),
+>   `/api/auth/exchange` rejects it, and every call fails with
+>   "Could not exchange the provided refresh token for '<audience>'".
+> - `_token_for` gives the header priority over the session, so a fresh skill
+>   login is ignored and `brainkb_whoami` reports "not signed in" straight after
+>   signing in.
+>
+> **Workaround:** disconnect and reconnect the connector in the app's settings.
+> **Planned fix:** fall back to the session login when exchanging the header
+> token fails; log why `_exchange` / `_pat_exchange` failed; make an expired
+> stored token return `invalid_grant` (or a 401 with `WWW-Authenticate`) so the
+> app asks the user to sign in again by itself.
+
 ### Expiration — what lasts how long
 
 | Credential | Lifetime | Notes |

@@ -78,6 +78,7 @@ from urllib.parse import quote
 import anyio
 import anyio.to_thread
 import httpx
+import maintenance
 import qa_registry
 from mcp.server.fastmcp import FastMCP
 
@@ -235,17 +236,57 @@ def _busy(detail: str, status: int) -> Dict[str, Any]:
             "retry_after_sec": 5, "detail": detail}
 
 
+# Maintenance mode (see maintenance.py). Tools that still answer while the service
+# is under maintenance: the status itself, switching it off, and two that only
+# report or drop local auth state. qa_list reads the bundled registry, not the backend.
+_MAINT_EXEMPT = {"brainkb_status", "brainkb_set_maintenance", "brainkb_whoami",
+                 "brainkb_logout", "brainkb_qa_list"}
+
+
+def _maint_refusal(what: str) -> Optional[Dict[str, Any]]:
+    """The refusal for a `what` ('write' or 'all') call under active maintenance,
+    or None if it may proceed. Verified Admin/SuperAdmin callers always proceed, so
+    they can check an upgrade before announcing it finished. Runs in a tool thread."""
+    st = maintenance.status()
+    if not st["active"] or (what != "write" and st.get("read_only")):
+        return None
+    if _privileged():
+        return None
+    return maintenance.refusal(st, "Writing to BrainKB" if what == "write" else "This call")
+
+
+def _with_notice(result: Any) -> Any:
+    """Attach the maintenance notice to a result while maintenance is announced or
+    under way (a read-only window, or an admin let through), so the agent can tell
+    the user. Dicts get a key and strings a trailing line; other shapes are left
+    alone rather than changed under clients that parse them."""
+    st = maintenance.status()
+    if st["status"] == "ok":
+        return result
+    note = maintenance.describe(st)
+    if isinstance(result, dict) and not result.get("maintenance"):
+        return {**result, "maintenance_notice": note}
+    if isinstance(result, str):
+        return f"{result}\n\n[maintenance] {note}"
+    return result
+
+
 def _tool(*dargs: Any, **dkwargs: Any) -> Any:
     register = _register_tool(*dargs, **dkwargs)
 
     def wrap(fn: Any) -> Any:
         if inspect.iscoroutinefunction(fn):
             return register(fn)
+        exempt = fn.__name__ in _MAINT_EXEMPT
 
         @functools.wraps(fn)
         async def run_in_thread(*args: Any, **kwargs: Any) -> Any:
             admit, threads = _limiter("admit"), _limiter("threads")
             key = _caller_key() if _IS_REMOTE else "local"
+            if not exempt and maintenance.status()["active"]:
+                refused = await anyio.to_thread.run_sync(_maint_refusal, "all")
+                if refused:
+                    return refused
             if key.startswith("cred:") and _privilege_known(key) is None:
                 # First call with this credential: settle whether it is an admin
                 # (may exchange a PAT, so off the loop) before applying the caps.
@@ -268,7 +309,7 @@ def _tool(*dargs: Any, **dkwargs: Any) -> Any:
                                  f"{_TOOL_QUEUE_WAIT}s). Retry in a few seconds.", 503)
                 try:
                     return await anyio.to_thread.run_sync(
-                        lambda: _cap_result(fn(*args, **kwargs)), limiter=threads)
+                        lambda: _cap_result(_with_notice(fn(*args, **kwargs))), limiter=threads)
                 finally:
                     admit.release()
             finally:
