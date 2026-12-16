@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>BrainKB MCP: back shortly</title>
+<!-- Served by the reverse proxy while the MCP container is unreachable (being
+     replaced during a deploy, restarting, or down). Self-contained on purpose: the
+     server it would load assets from is the one that is down. -->
+<style>
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#f7f8fb;
+       color:#1b2333;font:16px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+  main{max-width:520px;padding:40px 28px;text-align:center}
+  h1{font-size:28px;letter-spacing:-.5px;margin:0 0 12px}
+  p{margin:0 0 14px;color:#4a5568}
+  .dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#e0a100;
+       margin-right:8px;vertical-align:middle}
+  code{font:14px ui-monospace,Menlo,monospace;background:#eceff5;padding:2px 6px;border-radius:4px}
+</style>
+</head>
+<body>
+<main>
+  <p><span class="dot"></span><strong>Maintenance</strong></p>
+  <h1>BrainKB MCP is being updated</h1>
+  <p>The service is restarting for maintenance or an upgrade and should be back
+  within a few minutes. Your data and spaces are not affected.</p>
+  <p>Agents connected to <code>/mcp</code> can retry the same request shortly.
+  This page refreshes itself every minute.</p>
+</main>
+<script>setTimeout(function () { location.reload(); }, 60000);</script>
+</body>
+</html>
