@@ -79,6 +79,7 @@ import anyio
 import anyio.to_thread
 import httpx
 import maintenance
+import metrics
 import qa_registry
 from mcp.server.fastmcp import FastMCP
 
@@ -310,11 +311,15 @@ def _tool(*dargs: Any, **dkwargs: Any) -> Any:
                 if waiting.cancelled_caught:
                     return _busy(f"The server is busy (no free slot within "
                                  f"{_TOOL_QUEUE_WAIT}s). Retry in a few seconds.", 503)
+                started, ok = time.perf_counter(), False
                 try:
-                    return await anyio.to_thread.run_sync(
+                    result = await anyio.to_thread.run_sync(
                         lambda: post(fn(*args, **kwargs)), limiter=threads)
+                    ok = not (isinstance(result, dict) and result.get("error") is True)
+                    return result
                 finally:
                     admit.release()
+                    metrics.tool_call(fn.__name__, time.perf_counter() - started, ok)
             finally:
                 _INFLIGHT[key] -= 1
                 if not _INFLIGHT[key]:
@@ -4345,7 +4350,8 @@ def _serve_http() -> None:
     connections (uvicorn answers 503 past MCP_MAX_CONNECTIONS)."""
     import uvicorn
 
-    uvicorn.run(_HttpGuard(mcp.streamable_http_app()),
+    metrics.start()  # a separate port, only with MCP_METRICS_PORT (metrics.py)
+    uvicorn.run(metrics.HttpMetrics(_HttpGuard(mcp.streamable_http_app())),
                 host=mcp.settings.host, port=mcp.settings.port,
                 log_level=mcp.settings.log_level.lower(),
                 limit_concurrency=_MAX_CONNECTIONS if _MAX_CONNECTIONS > 0 else None)

@@ -23,10 +23,14 @@ services:
       # publishes via iptables and bypasses host firewalls (ufw), so the security
       # group is the only thing standing in front of an unauthenticated endpoint.
       - "${MCP_BIND_ADDR:-127.0.0.1}:8080:8080"
+      # Prometheus metrics (metrics.py), only when MCP_METRICS_PORT is set in .env. Open it to the
+      # monitoring server alone (MCP_METRICS_BIND_ADDR and the security group), never via the load balancer.
+      - "${MCP_METRICS_BIND_ADDR:-127.0.0.1}:${MCP_METRICS_PORT:-9101}:${MCP_METRICS_PORT:-9101}"
     environment:
       MCP_TRANSPORT: streamable-http
       MCP_HOST: 0.0.0.0
       MCP_PORT: "8080"
+      MCP_METRICS_PORT: "${MCP_METRICS_PORT:-}"
       # Backends a caller may target via X-BrainKB-Base-URL / base_url. BRAINKB_URL
       # is always allowed; everything else is refused, because that URL is where
       # credentials get sent. Empty is the tightest setting and correct when the

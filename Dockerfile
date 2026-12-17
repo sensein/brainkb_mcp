@@ -25,7 +25,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
 assert tuple(map(int, pip.__version__.split('.')[:3])) >= (26, 2, 2), pip.__version__; \
 assert certifi.__version__ >= '2026.10.19' and vc.__version__ >= '2026.10.19', (certifi.__version__, vc.__version__)"
 
-COPY server.py server.json maintenance.py qa_registry.py named_entities_qa.py resources_qa.py resource_entity_bridge_qa.py oauth_server.py ./
+COPY server.py server.json maintenance.py metrics.py qa_registry.py named_entities_qa.py resources_qa.py resource_entity_bridge_qa.py oauth_server.py ./
 COPY static/ ./static/
 
 # Runtime defaults for the hosted remote. Override BRAINKB_URL at deploy time to
