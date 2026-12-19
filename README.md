@@ -39,6 +39,12 @@ Authorization is enforced **server-side** (roles → capabilities → space memb
 | `brainkb_create_token(name, days?)` | Mint a PAT (shown **once**). The recommended credential; see the lifetime table below |
 | `brainkb_list_tokens()` / `brainkb_revoke_token(token_id)` | List your PATs / revoke one instantly |
 
+### Service status
+| Tool | What it does |
+|------|--------------|
+| `brainkb_status()` | Is BrainKB available? `ok`, `scheduled` or `maintenance`, with the message and times. No sign-in needed |
+| `brainkb_set_maintenance(action, message?, starts_at?, ends_at?, read_only?)` | Admin/SuperAdmin: `on`, `schedule` or `off` (see [Maintenance mode](#maintenance-mode)) |
+
 ### Spaces
 | Tool | What it does |
 |------|--------------|
@@ -459,6 +465,28 @@ the user presses Back and pastes it into the sign-in page.
 Set `MCP_OAUTH_ENABLED=false` to turn all of this off; the header, PAT and
 in-session login paths keep working either way.
 
+> **Known issue (to fix later): a connector stops working after its token goes stale.**
+> Using the MCP server on its own works: in-session login, PATs and the
+> `Authorization` header are all fine. The problem only appears when an app
+> connected through OAuth (e.g. claude.ai) is combined with an in-session login
+> (`brainkb_globus_login` / `brainkb_finish_login`, as the BrainKB skills do):
+>
+> - The connector's token *is* a usermanagement refresh token. It has a fixed
+>   12h life (`USERMANAGEMENT_REFRESH_TOKEN_TTL_MIN`), and `exchange_refresh_token`
+>   in `oauth_server.py` only re-wraps that same token, so it never gets a new one.
+> - Once that token expires (or the usermanagement signing key changes),
+>   `/api/auth/exchange` rejects it, and every call fails with
+>   "Could not exchange the provided refresh token for '<audience>'".
+> - `_token_for` gives the header priority over the session, so a fresh skill
+>   login is ignored and `brainkb_whoami` reports "not signed in" straight after
+>   signing in.
+>
+> **Workaround:** disconnect and reconnect the connector in the app's settings.
+> **Planned fix:** fall back to the session login when exchanging the header
+> token fails; log why `_exchange` / `_pat_exchange` failed; make an expired
+> stored token return `invalid_grant` (or a 401 with `WWW-Authenticate`) so the
+> app asks the user to sign in again by itself.
+
 ### Expiration — what lasts how long
 
 | Credential | Lifetime | Notes |
@@ -545,7 +573,8 @@ Three public, unauthenticated routes exist for humans and load balancers:
 | Route | Response |
 |-------|----------|
 | `GET /` | Landing page: what the server does, the `claude mcp add` command, the `/upload` example, a link to the BrainKB skill, and why `/mcp` returns 406 in a browser. Its status dot polls `/healthz` |
-| `GET /logo.png` | The BrainKB logo used by the landing page (also its favicon) |
+| `GET /logo.png` | The BrainKB logo (`static/brainkb/logo-light.png`); the landing page uses `/brainkb/logo-light.png` |
+| `GET /favicon.ico`, `/favicon.svg`, `/apple-touch-icon.png`, `/site.webmanifest`, `/brainkb/*` | Brand icons from `static/` |
 | `GET /healthz` | `200` `ok` — liveness for the target group |
 
 None of them discloses configuration (no backend URLs, versions, or request echo),
@@ -662,6 +691,51 @@ Degradation is fail-safe in both directions: a wrong or stale entry means
 `X-Forwarded-For` is ignored and limits key on the proxy (everyone shares one
 bucket) — never that a forged header is believed. Unparseable entries are reported
 at startup and not trusted.
+
+### Maintenance mode
+
+Use it for a deploy, an instance upgrade or backend work, so callers get a clear
+"under maintenance, back by X" instead of unexplained errors. It switches on and off
+**without a restart**; the state is a small JSON file (`MCP_MAINTENANCE_FILE`,
+default `/var/lib/brainkb-mcp/maintenance.json`, on a named volume in compose).
+
+```bash
+# Announce ahead of time: everything still works, results carry a notice
+docker exec brainkb-mcp python maintenance.py schedule --at 2026-12-20T14:00Z \
+    --until 2026-12-20T15:00Z --message "Upgrading the graph database."
+# Start now (or let the scheduled start take effect on its own)
+docker exec brainkb-mcp python maintenance.py on --until 1h --message "Instance upgrade."
+# Keep reads, pause writes (ingest, edits, admin changes, /upload)
+docker exec brainkb-mcp python maintenance.py on --read-only --until 30m
+docker exec brainkb-mcp python maintenance.py status
+docker exec brainkb-mcp python maintenance.py off
+```
+
+An Admin/SuperAdmin can do the same from any MCP client with
+`brainkb_set_maintenance` (useful on ECS, where `docker exec` is awkward).
+
+| Phase | What callers see |
+|-------|------------------|
+| `scheduled` | Normal service. Tool results gain a `maintenance_notice` (a dict key, or a trailing line on text results); the landing page shows a banner |
+| `maintenance` | Tool calls return a retryable `503` with `"maintenance": true`, the message, `ends_at` and `retry_after_sec`, which agents relay to the user. `read_only` refuses only writes. `/upload` answers `503` + `Retry-After` |
+| both | `GET /status` returns JSON for monitors and status pages; `/healthz` stays `200` (so the load balancer keeps routing here) and adds `X-BrainKB-Status` |
+
+- **Admins keep full access** during maintenance (verified the same way as the
+  rate-limit exemption), so you can check the upgrade before switching it `off`.
+- **It never ends by itself.** Past `ends_at` the notice says the work is running
+  late; run `off` when you are done. An unreadable state file counts as *on*.
+- **Several replicas:** each one reads its own file. Point `MCP_MAINTENANCE_FILE`
+  at shared storage (EFS), or set it on every replica.
+- **While the container itself is down** (being replaced by `docker compose up -d
+  --build`), nothing in the MCP can answer, so the proxy has to. Use
+  [deploy/nginx-maintenance.conf](deploy/nginx-maintenance.conf) with
+  [deploy/maintenance.html](deploy/maintenance.html). Browsers get a page; `/mcp`
+  and API callers get the same JSON shape as above. Behind an ALB, add a
+  fixed-response listener rule for the length of the deploy.
+
+Typical upgrade: `schedule` ahead of time, then let it start (or run `on`),
+deploy (the flag survives the container swap on the volume), check the upgrade as
+an admin, then run `off`.
 
 ### Credentials: local vs remote (important)
 

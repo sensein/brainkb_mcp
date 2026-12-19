@@ -23,10 +23,14 @@ services:
       # publishes via iptables and bypasses host firewalls (ufw), so the security
       # group is the only thing standing in front of an unauthenticated endpoint.
       - "${MCP_BIND_ADDR:-127.0.0.1}:8080:8080"
+      # Prometheus metrics (metrics.py), only when MCP_METRICS_PORT is set in .env. Open it to the
+      # monitoring server alone (MCP_METRICS_BIND_ADDR and the security group), never via the load balancer.
+      - "${MCP_METRICS_BIND_ADDR:-127.0.0.1}:${MCP_METRICS_PORT:-9101}:${MCP_METRICS_PORT:-9101}"
     environment:
       MCP_TRANSPORT: streamable-http
       MCP_HOST: 0.0.0.0
       MCP_PORT: "8080"
+      MCP_METRICS_PORT: "${MCP_METRICS_PORT:-}"
       # Backends a caller may target via X-BrainKB-Base-URL / base_url. BRAINKB_URL
       # is always allowed; everything else is refused, because that URL is where
       # credentials get sent. Empty is the tightest setting and correct when the
@@ -64,6 +68,11 @@ services:
       MCP_UPLOAD_MAX_BYTES: ${MCP_UPLOAD_MAX_BYTES:-5000000000}
       MCP_UPLOAD_TOTAL_BYTES: ${MCP_UPLOAD_TOTAL_BYTES:-20000000000}
       MCP_UPLOAD_TTL_MIN: ${MCP_UPLOAD_TTL_MIN:-360}
+      # Maintenance-mode flag (maintenance.py). Lives on the named volume below so
+      # it survives `docker compose up -d --build`: a deploy that recreates the
+      # container keeps telling callers about the maintenance until you run
+      # `docker exec brainkb-mcp python maintenance.py off`.
+      MCP_MAINTENANCE_FILE: ${MCP_MAINTENANCE_FILE:-/var/lib/brainkb-mcp/maintenance.json}
     # Neither mount is required. First entry: only if you set MCP_INGEST_ROOT (remote
     # file ingest) — the container path must match it exactly, and ro so ingest can't
     # write into it. Second: only to persist POST /upload's staging area across a
@@ -71,9 +80,13 @@ services:
     # so uploads work without it. If you do mount a host directory there, chown it to
     # 10001 — the container runs non-root, and otherwise the server warns at startup
     # and stages in a temp dir instead.
-    # volumes:
+    # (add these under the `volumes:` list below, next to brainkb-mcp-state)
     #   - /srv/brainkb-ingest:/srv/brainkb-ingest:ro
     #   - /var/lib/brainkb-uploads:/var/lib/brainkb-uploads
+    # Persists the maintenance flag across container replacement. A named volume
+    # takes its ownership (uid 10001) from the image's directory on first use.
+    volumes:
+      - brainkb-mcp-state:/var/lib/brainkb-mcp
     # Make host.docker.internal resolve to the host on Linux/EC2 (it's built in on
     # macOS/Windows Docker Desktop). This is what lets the MCP reach the
     # co-located query_service/usermanagement without host networking, keeping
@@ -86,3 +99,6 @@ services:
       - path: .env
         required: false
     restart: unless-stopped
+
+volumes:
+  brainkb-mcp-state:
