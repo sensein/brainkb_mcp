@@ -251,7 +251,7 @@ _MAINT_EXEMPT = {"brainkb_status", "brainkb_set_maintenance", "brainkb_whoami",
 # The NeuroSchema tools read neuroschema.org, not the BrainKB backend, so its
 # maintenance does not concern them either.
 _MAINT_EXEMPT |= {f"brainkb_neuroschema_{t}" for t in (
-    "search", "get", "history", "overview", "connections", "contributors", "runs")}
+    "search", "get", "history", "overview", "connections", "embed", "contributors", "runs")}
 
 
 def _maint_refusal(what: str) -> Optional[Dict[str, Any]]:
@@ -2850,6 +2850,32 @@ def brainkb_neuroschema_connections(resource: str = "", layer: str = "", scope: 
     scope: bridge (between research communities) | within | shared.
     Bridges come first; limit/offset page the list."""
     return _neuroschema(neuroschema.connections, resource, layer, scope, limit, offset)
+
+
+@mcp.tool()
+def brainkb_neuroschema_embed(resource: str = "", select: bool = False, hide_communities: str = "",
+                              hide_layers: str = "", controls: bool = False, theme: str = "",
+                              label_text: float = 1, header_text: float = 1, height: int = 520) -> Any:
+    """Ready-to-paste code that shows NeuroSchema's ecosystem graph on another
+    site, README or slide — "embed BIDS and what it connects to on our website",
+    "a figure of the standards landscape for my README". Returns two forms: an
+    interactive `iframe` (HTML) and a self-contained SVG `picture` (HTML <img> and
+    Markdown), each linking back to NeuroSchema. Give the user the snippet for
+    where they will paste it. To describe the links in words instead, use
+    brainkb_neuroschema_connections.
+
+    resource: an id, acronym or name; shows it with the resources linked to it.
+       Omit for the whole graph.
+    select: open the interactive graph with the resource's details panel showing.
+    hide_communities / hide_layers: comma-separated ids or labels to leave out
+       ("Omics, Clinical"); brainkb_neuroschema_connections() lists them.
+    controls: show the search box and filters above the interactive graph.
+    theme: light | dark (default: the visitor's system setting).
+    label_text / header_text: text size, 1 (default), 1.25, 1.5, 1.75, 2, 2.5, 3...
+    height: iframe height in pixels.
+    Hiding and text sizes apply to the interactive graph only, not the picture."""
+    return _neuroschema(neuroschema.embed, resource, select, hide_communities, hide_layers,
+                        controls, theme, label_text, header_text, height)
 
 
 @mcp.tool()

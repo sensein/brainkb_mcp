@@ -208,6 +208,32 @@ def test_connections(site):
     assert whole["resources"] == 3 and whole["links"] == 2 and whole["most_connected"][0]["id"] == "bids"
 
 
+def test_embed(site):
+    e = ns.embed("BIDS")
+    assert e["iframe"]["url"] == "https://neuroschema.org/ecosystem/embed/?only=bids"
+    assert 'src="https://neuroschema.org/ecosystem/embed/?only=bids"' in e["iframe"]["html"]
+    assert e["picture"]["url"] == "https://neuroschema.org/ecosystem/figure/bids.svg"
+    assert e["picture"]["markdown"].endswith("](https://neuroschema.org/ecosystem/?only=bids)")
+    whole = ns.embed()
+    assert whole["iframe"]["url"].endswith("/ecosystem/embed/") and whole["picture"]["url"].endswith("/figure/all.svg")
+    opts = ns.embed("bids", select=True, hide_communities="Neurophysiology", hide_layers="data_standard",
+                    controls=True, theme="dark", label_text=1.5, height=99999)
+    assert opts["iframe"]["url"].endswith(
+        "?only=bids&focus=bids&hideCols=neurophysiology&hideRows=data_standard&labelText=1.5&controls=1&theme=dark")
+    assert "&amp;focus=bids" in opts["iframe"]["html"] and 'height="2000"' in opts["iframe"]["html"]
+    assert "controls" not in opts["page_url"] and len(opts["notes"]) == 3
+    assert ns.embed("bids", hide_communities="nope")["allowed"][0]["id"] == "neuroimaging"
+    assert ns.embed("bids", theme="pink")["status_code"] == 400
+    assert ns.embed("bids", label_text=1.1)["status_code"] == 400
+    assert ns.embed("nothing")["status_code"] == 404
+    # a resource with no links has no picture of its own
+    site.files["/ecosystem.json"] = {**ECO, "nodes": ECO["nodes"] + [
+        {"id": "solo", "label": "Solo", "name": "Solo", "layer": "data_standard", "communities": ["neuroimaging"]}]}
+    ns.reset()
+    solo = ns.embed("solo")
+    assert solo["picture"]["url"].endswith("/figure/all.svg") and solo["iframe"]["url"].endswith("?focus=solo")
+
+
 def test_contributors(site):
     everyone = ns.contributors()
     assert [c["github"] for c in everyone["contributors"]] == ["bob", "a"] and everyone["contributors"][0]["added"] == 2

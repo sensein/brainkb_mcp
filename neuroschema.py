@@ -35,6 +35,7 @@ No MCP imports: importable and testable on its own (test_neuroschema.py).
 from __future__ import annotations
 
 import difflib
+import html
 import json
 import os
 import re
@@ -42,6 +43,7 @@ import threading
 import time
 from collections import OrderedDict
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+from urllib.parse import quote, urlencode
 
 import httpx
 
@@ -611,10 +613,7 @@ def connections(resource: str = "", layer: str = "", scope: str = "",
         }
         return _with_source(compact(out), doc)
 
-    node = _derived(doc, "names", _node_names).get(_norm(resource))
-    if node is None:
-        row = resolve(resource)  # a catalog resource by another of its names
-        node = next((n for n in g["nodes"] if row and n.get("entry") == row["id"]), None)
+    node = _find_node(doc, resource)
     if node is None:
         return _error(f"{resource!r} is not in NeuroSchema's ecosystem graph. Call "
                       "brainkb_neuroschema_connections() for the resources that are.")
@@ -645,8 +644,123 @@ def connections(resource: str = "", layer: str = "", scope: str = "",
     out = {"resource": compact(_node_summary(node, labels)), "by_scope": by_scope,
            "connections": compact(rows), "page": page,
            "graph_url": f"{BASE_URL}/ecosystem/?focus={node['id']}",
+           "embed": "brainkb_neuroschema_embed gives an iframe or picture of this for another site.",
            "order": "bridges between communities first"}
     return _with_source(out, doc)
+
+
+def _find_node(doc: _Doc, resource: str) -> Optional[dict]:
+    node = _derived(doc, "names", _node_names).get(_norm(resource))
+    if node is None:
+        row = resolve(resource)  # a catalog resource by another of its names
+        node = next((n for n in doc.data["nodes"] if row and n.get("entry") == row["id"]), None)
+    return node
+
+
+def _group_ids(groups: List[dict], wanted: str, what: str) -> Tuple[List[str], Optional[Dict[str, Any]]]:
+    """Comma-separated community or layer names (ids or labels) -> their ids."""
+    by_name: Dict[str, str] = {}
+    for g in groups:
+        for k in (g.get("id"), g.get("label")):
+            by_name.setdefault(_norm(k), g["id"])
+    out: List[str] = []
+    for name in filter(None, (x.strip() for x in str(wanted or "").split(","))):
+        gid = by_name.get(_norm(name))
+        if gid is None:
+            return [], _error(f"Unknown {what} {name!r}.", 400,
+                              allowed=[{"id": g["id"], "label": g.get("label")} for g in groups])
+        if gid not in out:
+            out.append(gid)
+    return out, None
+
+
+_TEXT_SIZES = (1, 1.25, 1.5, 1.75, 2, 2.5, 3, 4, 5, 6, 8, 10)  # the steps the site accepts
+
+
+def embed(resource: str = "", select: bool = False, hide_communities: str = "", hide_layers: str = "",
+          controls: bool = False, theme: str = "", label_text: float = 1, header_text: float = 1,
+          height: int = 520) -> Dict[str, Any]:
+    """Snippets that show the ecosystem graph on another site (/api-docs/#embed): the
+    interactive graph for an <iframe>, and a self-contained SVG for an <img> or Markdown."""
+    doc = _graph()
+    g = doc.data
+    theme = (theme or "").strip().lower()
+    if theme not in ("", "light", "dark"):
+        return _error(f"Unknown theme {theme!r}.", 400, allowed=["light", "dark"])
+    for name, size in (("label_text", label_text), ("header_text", header_text)):
+        if size not in _TEXT_SIZES:
+            return _error(f"{name} must be one of the site's text sizes.", 400, allowed=list(_TEXT_SIZES))
+    cols, err = _group_ids(g.get("communities") or [], hide_communities, "community")
+    rows, err = (cols, err) if err else _group_ids(g.get("layers") or [], hide_layers, "layer")
+    if err:
+        return err
+    node = None
+    if resource:
+        node = _find_node(doc, resource)
+        if node is None:
+            return _error(f"{resource!r} is not in NeuroSchema's ecosystem graph. Call "
+                          "brainkb_neuroschema_connections() for the resources that are.")
+    linked = bool(node) and any(node["id"] in (e.get("s"), e.get("t")) for e in g.get("edges") or [])
+
+    q: Dict[str, Any] = {}
+    if node and linked:
+        q["only"] = node["id"]
+    if node and (select or not linked):
+        q["focus"] = node["id"]
+    if cols:
+        q["hideCols"] = ",".join(cols)
+    if rows:
+        q["hideRows"] = ",".join(rows)
+    if label_text != 1:
+        q["labelText"] = label_text
+    if header_text != 1:
+        q["headText"] = header_text
+    page_q = urlencode(q, safe=",")
+    if controls:
+        q["controls"] = 1
+    if theme:
+        q["theme"] = theme
+    embed_q = urlencode(q, safe=",")
+    eco = f"{BASE_URL}/ecosystem/"
+    embed_url = f"{eco}embed/" + (f"?{embed_q}" if embed_q else "")
+    page_url = eco + (f"?{page_q}" if page_q else "")
+    # Only a resource with links has a picture of its own; otherwise the whole graph.
+    figure_url = f"{eco}figure/{quote(node['id'], safe='') if linked else 'all'}.svg"
+    label = (node.get("label") or node["id"]) if node else None
+    title = f"{label} in the NeuroSchema ecosystem graph" if label else "NeuroSchema ecosystem graph"
+    alt = (f"{label} and the standards, archives and vocabularies it connects to (NeuroSchema)" if linked
+           else "The neuroscience data standards ecosystem (NeuroSchema)")
+    a = lambda v: html.escape(str(v), quote=True)  # noqa: E731
+    height = max(200, min(int(height or 520), 2000))
+    md_alt = alt.replace("[", "(").replace("]", ")")
+    notes = ["Both are rebuilt with the NeuroSchema site, so they stay current without copying anything.",
+             "Please keep the link back to NeuroSchema, so readers can reach the sources behind each link."]
+    if hide_communities or hide_layers or label_text != 1 or header_text != 1:
+        notes.append("The picture uses the site's own layout: hidden communities and layers and text "
+                     "sizes apply to the interactive graph only.")
+    if node and not linked:
+        notes.append(f"{label} has no links in the graph, so the picture is of the whole graph and the "
+                     "interactive graph opens with it selected.")
+    out = {
+        "resource": compact(_node_summary(node, _derived(doc, "labels", _labels))) if node else None,
+        "iframe": {
+            "use": "Web pages. Interactive: pan, zoom, hover, click a resource for its links and sources. "
+                   "No header, analytics or cookies. It fills the iframe, so size the iframe.",
+            "url": embed_url,
+            "html": (f'<iframe src="{a(embed_url)}" title="{a(title)}" width="100%" height="{height}" '
+                     'style="border:1px solid #d9d6cc;border-radius:8px" loading="lazy"></iframe>'),
+        },
+        "picture": {
+            "use": "Markdown, READMEs and slides, where an iframe is not allowed. A self-contained SVG.",
+            "url": figure_url,
+            "html": f'<a href="{a(page_url)}"><img src="{a(figure_url)}" alt="{a(alt)}"></a>',
+            "markdown": f"[![{md_alt}]({figure_url})]({page_url})",
+        },
+        "page_url": page_url,
+        "notes": notes,
+        "docs": f"{BASE_URL}/api-docs/#embed",
+    }
+    return _with_source(compact(out), doc)
 
 
 # --------------------------------------------------------------------------- #
