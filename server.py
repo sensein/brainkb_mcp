@@ -78,6 +78,8 @@ from urllib.parse import quote
 import anyio
 import anyio.to_thread
 import httpx
+import maintenance
+import metrics
 import qa_registry
 from mcp.server.fastmcp import FastMCP
 
@@ -235,17 +237,60 @@ def _busy(detail: str, status: int) -> Dict[str, Any]:
             "retry_after_sec": 5, "detail": detail}
 
 
+# Maintenance mode (see maintenance.py). Tools that still answer while the service
+# is under maintenance: the status itself, switching it off, and two that only
+# report or drop local auth state. qa_list reads the bundled registry, not the backend.
+_MAINT_EXEMPT = {"brainkb_status", "brainkb_set_maintenance", "brainkb_whoami",
+                 "brainkb_logout", "brainkb_qa_list"}
+
+
+def _maint_refusal(what: str) -> Optional[Dict[str, Any]]:
+    """The refusal for a `what` ('write' or 'all') call under active maintenance,
+    or None if it may proceed. Verified Admin/SuperAdmin callers always proceed, so
+    they can check an upgrade before announcing it finished. Runs in a tool thread."""
+    st = maintenance.status()
+    if not st["active"] or (what != "write" and st.get("read_only")):
+        return None
+    if _privileged():
+        return None
+    return maintenance.refusal(st, "Writing to BrainKB" if what == "write" else "This call")
+
+
+def _with_notice(result: Any) -> Any:
+    """Attach the maintenance notice to a result while maintenance is announced or
+    under way (a read-only window, or an admin let through), so the agent can tell
+    the user. Dicts get a key and strings a trailing line; other shapes are left
+    alone rather than changed under clients that parse them."""
+    st = maintenance.status()
+    if st["status"] == "ok":
+        return result
+    note = maintenance.describe(st)
+    if isinstance(result, dict) and not result.get("maintenance"):
+        return {**result, "maintenance_notice": note}
+    if isinstance(result, str):
+        return f"{result}\n\n[maintenance] {note}"
+    return result
+
+
 def _tool(*dargs: Any, **dkwargs: Any) -> Any:
     register = _register_tool(*dargs, **dkwargs)
 
     def wrap(fn: Any) -> Any:
         if inspect.iscoroutinefunction(fn):
             return register(fn)
+        exempt = fn.__name__ in _MAINT_EXEMPT
+        # The status tools already say it all; a notice on them would repeat it.
+        noticed = fn.__name__ not in ("brainkb_status", "brainkb_set_maintenance")
+        post = (lambda r: _cap_result(_with_notice(r))) if noticed else _cap_result
 
         @functools.wraps(fn)
         async def run_in_thread(*args: Any, **kwargs: Any) -> Any:
             admit, threads = _limiter("admit"), _limiter("threads")
             key = _caller_key() if _IS_REMOTE else "local"
+            if not exempt and maintenance.status()["active"]:
+                refused = await anyio.to_thread.run_sync(_maint_refusal, "all")
+                if refused:
+                    return refused
             if key.startswith("cred:") and _privilege_known(key) is None:
                 # First call with this credential: settle whether it is an admin
                 # (may exchange a PAT, so off the loop) before applying the caps.
@@ -266,11 +311,15 @@ def _tool(*dargs: Any, **dkwargs: Any) -> Any:
                 if waiting.cancelled_caught:
                     return _busy(f"The server is busy (no free slot within "
                                  f"{_TOOL_QUEUE_WAIT}s). Retry in a few seconds.", 503)
+                started, ok = time.perf_counter(), False
                 try:
-                    return await anyio.to_thread.run_sync(
-                        lambda: _cap_result(fn(*args, **kwargs)), limiter=threads)
+                    result = await anyio.to_thread.run_sync(
+                        lambda: post(fn(*args, **kwargs)), limiter=threads)
+                    ok = not (isinstance(result, dict) and result.get("error") is True)
+                    return result
                 finally:
                     admit.release()
+                    metrics.tool_call(fn.__name__, time.perf_counter() - started, ok)
             finally:
                 _INFLIGHT[key] -= 1
                 if not _INFLIGHT[key]:
@@ -1227,6 +1276,8 @@ def _post(path: str, params: Optional[Dict[str, Any]] = None,
         return dict(_BAD_PATH)
     if not _rate_ok("write", _RL_WRITE):
         return _rl_error("write", _RL_WRITE)
+    if (refused := _maint_refusal("write")):
+        return refused
     try:
         ctx = _resolve()
         headers = {"Authorization": f"Bearer {ctx['token']}"}
@@ -1247,6 +1298,8 @@ def _patch(path: str, json: Any = None) -> Any:
         return dict(_BAD_PATH)
     if not _rate_ok("write", _RL_WRITE):
         return _rl_error("write", _RL_WRITE)
+    if (refused := _maint_refusal("write")):
+        return refused
     try:
         ctx = _resolve()
         resp = _HTTP.patch(f"{ctx['url']}{path}",
@@ -1264,6 +1317,8 @@ def _delete(path: str, params: Optional[Dict[str, Any]] = None,
         return dict(_BAD_PATH)
     if not _rate_ok("write", _RL_WRITE):
         return _rl_error("write", _RL_WRITE)
+    if (refused := _maint_refusal("write")):
+        return refused
     try:
         ctx = _resolve()
         resp = _HTTP.delete(f"{ctx['url']}{path}", params=params,
@@ -1291,6 +1346,8 @@ def _um(method: str, path: str, json: Any = None, params: Any = None, _retry: bo
         return dict(_BAD_PATH)
     if _retry and not _rate_ok("admin", _RL_ADMIN):
         return _rl_error("admin", _RL_ADMIN)
+    if method.upper() != "GET" and (refused := _maint_refusal("write")):
+        return refused
     try:
         um = _um_base(_allowed_base(_request_headers().get("x-brainkb-base-url")))
     except _NotAuthed as e:
@@ -1482,6 +1539,62 @@ def brainkb_whoami() -> Dict[str, Any]:
                          "PAT with brainkb_create_token(name, days) so the next "
                          "session needs no browser. Do not ask the user to choose "
                          "an auth method, and do not ask for a password.")}
+
+
+@mcp.tool()
+def brainkb_status() -> Dict[str, Any]:
+    """Is BrainKB available right now? No sign-in needed.
+
+    status is 'ok', 'scheduled' (maintenance announced for later; everything still
+    works) or 'maintenance' (under way: calls are refused, or only writes when
+    read_only is true). Includes the operators' message, starts_at/ends_at (UTC) and
+    retry_after_sec. Call it when a tool returns an error with "maintenance": true,
+    and relay `summary` to the user instead of retrying in a loop."""
+    st = maintenance.status()
+    return {**st, "summary": maintenance.describe(st), "server_version": SERVER_VERSION}
+
+
+@mcp.tool()
+def brainkb_set_maintenance(action: str, message: str = "", starts_at: str = "",
+                            ends_at: str = "", read_only: bool = False) -> Dict[str, Any]:
+    """Admin/SuperAdmin only: announce, start or end maintenance on this MCP server.
+
+    action: 'on' (start now), 'schedule' (announce; starts at starts_at) or 'off'.
+    message: what callers are told, e.g. "Upgrading the graph database."
+    starts_at / ends_at: ISO-8601 UTC (2026-12-20T14:00Z) or an offset from now
+    (30m, 2h, 1d). ends_at is the expected end; maintenance does NOT end by itself
+    when it passes; call action='off' when the work is done.
+    read_only: keep reads working and refuse only writes (ingest, edits, admin).
+
+    Admins keep full access during maintenance, so verify the upgrade, then 'off'.
+    The state lives on this server only: with several replicas, give them a shared
+    MCP_MAINTENANCE_FILE, or use `python maintenance.py` on each one."""
+    if _IS_REMOTE and not _privileged():
+        return {"error": True, "status_code": 403,
+                "detail": "Only a signed-in Admin or SuperAdmin can change maintenance mode."}
+    act = (action or "").strip().lower()
+    try:
+        who = _resolve().get("email") or ""
+    except Exception:
+        who = "local" if not _IS_REMOTE else ""
+    try:
+        if act == "off":
+            was_on = maintenance.clear()
+            st = maintenance.status()
+            out = {**st, "summary": "Maintenance ended." if was_on else "Maintenance was not on."}
+        elif act in ("on", "schedule"):
+            if act == "schedule" and not starts_at.strip():
+                return {"error": True, "detail": "action='schedule' needs starts_at."}
+            st = maintenance.set_state(message, starts_at if act == "schedule" else None,
+                                       ends_at, read_only, who)
+            out = {**st, "summary": maintenance.describe(st)}
+        else:
+            return {"error": True, "detail": "action must be 'on', 'schedule' or 'off'."}
+    except (ValueError, OSError) as e:
+        return {"error": True, "detail": str(e)}
+    print(f"[brainkb-mcp] maintenance {act} by {who or 'unknown'}: {out['summary']}",
+          file=sys.stderr, flush=True)
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -2949,6 +3062,14 @@ async def _upload(request: Any) -> Any:
         return JSONResponse({"error": True, "detail": (
             "uploads are disabled on this server (MCP_UPLOAD_ENABLED=false)")}, 403)
 
+    # An upload is a write, so it is refused under any maintenance (read-only too).
+    # Only an admin already verified by a tool call is let through: this route
+    # must not do a blocking token check before refusing.
+    mst = maintenance.status()
+    if mst["active"] and not _privileged_cached(_cred_key(request.headers.get("authorization", ""))):
+        return JSONResponse(maintenance.refusal(mst, "Uploading"), 503,
+                            headers={"Retry-After": str(mst["retry_after_sec"])})
+
     authz = request.headers.get("authorization", "")
     if authz[:7].lower() != "bearer " or not authz[7:].strip():
         return JSONResponse(
@@ -3079,7 +3200,8 @@ async def _upload(request: Any) -> Any:
 
 # Landing page for a browser that opens the server root. The CSS, JS and page
 # data are kept out of the f-string in _landing so their braces need no escaping.
-_LOGO_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "brainkb_logo.png")
+_STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
+_LOGO_PATH = os.path.join(_STATIC_DIR, "brainkb", "logo-light.png")
 
 _LANDING_CSS = """
 :root{--ink:#0b1628;--muted:#738094;--blue:#1d4ed8;--line:#e4e8ef;--pale:#f5f7fc;--green:#30ad86}
@@ -3094,7 +3216,7 @@ code,pre,.mono{font-family:'IBM Plex Mono',ui-monospace,SFMono-Regular,Menlo,mon
 
 header{height:90px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid var(--line)}
 .logo{display:flex;align-items:center;gap:12px;font-size:24px;font-weight:700;letter-spacing:-.8px}
-.logo img{width:40px;height:40px;border-radius:50%}
+.logo img{width:auto;height:44px}
 .logo small{font:500 12px 'IBM Plex Mono',monospace;color:var(--blue);background:#eff6ff;border:1px solid #dbeafe;border-radius:4px;padding:3px 6px;letter-spacing:0}
 nav{display:flex;align-items:center;gap:32px;font-size:14px;color:#596476}
 nav a:not(.btn):hover{color:var(--blue)}
@@ -3123,7 +3245,7 @@ h1 span{background:linear-gradient(92deg,#0b1628 0%,#1d4ed8 70%,#3b82f6 100%);-w
 .network path{fill:none;stroke:#93c5fd;stroke-width:1.5;stroke-dasharray:5 5;animation:flow 20s linear infinite}
 @keyframes flow{to{stroke-dashoffset:-200}}
 .core{z-index:2;width:142px;height:142px;border-radius:27px;background:#fff;border:1px solid #bfdbfe;box-shadow:0 14px 50px #1d4ed820,0 0 0 10px #ffffffa8;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:10px}
-.core img{width:56px;height:56px;border-radius:50%}
+.core img{width:118px;height:auto}
 .core strong{font-size:14px}
 .node{position:absolute;background:#fff;border:1px solid var(--line);border-radius:9px;box-shadow:0 5px 15px #26355607;padding:13px 16px;display:flex;align-items:center;gap:11px;font-size:14px;z-index:2}
 .node small{display:block;color:#8a93a4;font:11px 'IBM Plex Mono',monospace;margin-top:4px}
@@ -3291,7 +3413,7 @@ footer{border-top:1px solid var(--line);padding:24px 0 30px;display:flex;justify
 
 @media(max-width:900px){h1{font-size:50px}.hero{gap:0}.node{padding:10px;font-size:12px}.hero-visual{transform:scale(.92)}.wrap{padding:0 24px}.workflow,.connect{gap:22px}.workflow{padding:28px}.lower{gap:40px}.features{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:680px){header{height:76px}nav{gap:15px}nav>a:not(.navcta):not(.navpublic){display:none}.logo small{display:none}.hero{grid-template-columns:1fr;padding-top:45px;gap:20px}h1{font-size:44px;letter-spacing:-2px}.hero-visual{height:380px;transform:none}.brands{flex-wrap:wrap;gap:20px;font-size:16px;justify-content:center}.section{padding:55px 0}.section-title{display:block}.section-title>p{margin-top:20px}.features,.workflow,.lower,.connect{grid-template-columns:1fr}.features{gap:12px}.workflow{padding:25px;margin-bottom:55px}.lower{gap:18px;padding-bottom:45px}.cta{display:block}.cta .btn{margin-top:15px}footer{gap:20px;flex-wrap:wrap}h2{font-size:31px}.note{font-size:11px}.terminal-body{font-size:11px;padding:15px}.n1{left:0}.n4{right:0}}
-@media(max-width:420px){.node small{display:none}.hero-visual{height:340px}.core{width:124px;height:124px}.core img{width:48px;height:48px}}
+@media(max-width:420px){.node small{display:none}.hero-visual{height:340px}.core{width:124px;height:124px}.core img{width:104px;height:auto}}
 @media(prefers-reduced-motion:reduce){*{animation:none!important;scroll-behavior:auto!important;transition:none!important}}
 """
 
@@ -3300,11 +3422,14 @@ _LANDING_JS = """
   var status = document.getElementById('status');
   if (status && window.fetch) {
     var check = function () {
-      fetch('/healthz', {cache: 'no-store'}).then(function (r) { return r.ok; })
-        .catch(function () { return false; })
-        .then(function (up) {
-          status.classList.toggle('down', !up);
-          status.querySelector('span').textContent = up ? 'ONLINE' : 'OFFLINE';
+      fetch('/healthz', {cache: 'no-store'}).then(function (r) {
+          if (!r.ok) { return 'OFFLINE'; }
+          return r.headers.get('X-BrainKB-Status') === 'maintenance' ? 'MAINTENANCE' : 'ONLINE';
+        })
+        .catch(function () { return 'OFFLINE'; })
+        .then(function (state) {
+          status.classList.toggle('down', state !== 'ONLINE');
+          status.querySelector('span').textContent = state;
         });
     };
     check();
@@ -3586,6 +3711,21 @@ def _feature_card(icon: str, title: str, desc: str, examples: Any,
             f'<p>{desc}</p><div class="mini"><div class="mini-box">{rows}</div></div></article>')
 
 
+def _maintenance_banner() -> str:
+    """A strip across the top of the landing page while maintenance is announced
+    or under way; empty otherwise."""
+    st = maintenance.status()
+    if st["status"] == "ok":
+        return ""
+    active = st["active"]
+    bg, fg = ("#fdecea", "#8a1c12") if active and not st.get("read_only") else ("#fff6db", "#6b4e00")
+    label = "Maintenance in progress" if active else "Scheduled maintenance"
+    return (f'<div role="status" style="background:{bg};color:{fg};padding:12px 20px;'
+            f'text-align:center;font:500 15px/1.45 \'DM Sans\',system-ui,sans-serif;'
+            f'border-bottom:1px solid currentColor">'
+            f'<strong>{label}.</strong> {html.escape(maintenance.describe(st))}</div>')
+
+
 @mcp.custom_route("/", methods=["GET"])
 async def _landing(request: Any) -> Any:
     from starlette.responses import HTMLResponse
@@ -3630,16 +3770,21 @@ async def _landing(request: Any) -> Any:
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="description" content="BrainKB MCP lets AI agents interact with the BrainKB knowledge base through the Model Context Protocol.">
 <title>BrainKB MCP</title>
-<link rel="icon" type="image/png" href="/logo.png">
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/site.webmanifest">
+<meta name="theme-color" content="#101D49">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;550;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap">
 <style>{_LANDING_CSS}</style>
 </head>
 <body>
+{_maintenance_banner()}
 <div class="wrap">
 <header>
-  <a class="logo" href="#top" aria-label="BrainKB MCP home"><img src="/logo.png" alt="" width="40" height="40">BrainKB <small>MCP</small></a>
+  <a class="logo" href="#top" aria-label="BrainKB MCP home"><img src="/brainkb/logo-light.png" alt="BrainKB" width="164" height="44"><small>MCP</small></a>
   <nav aria-label="Main navigation">
     <a href="#capabilities">Capabilities</a>
     <a class="navpublic" href="#public">Open knowledge</a>
@@ -3670,7 +3815,7 @@ async def _landing(request: Any) -> Any:
     <svg class="network" viewBox="0 0 540 430" aria-hidden="true"><path d="M125 77 Q270 75 270 215 M425 118 Q400 215 270 215 M97 300 Q180 215 270 215 M425 338 Q270 355 270 215"/></svg>
     <div class="node n1"><span class="ico">✳</span><div>Your agent<small>REASON &amp; PLAN</small></div></div>
     <div class="node n2"><span class="ico">▤</span><div>Workspaces<small>INGEST &amp; SHARE</small></div></div>
-    <div class="core"><img src="/logo.png" alt="BrainKB" width="56" height="56"><strong>One connection.</strong></div>
+    <div class="core"><img src="/brainkb/logo-light.png" alt="BrainKB" width="118" height="32"><strong>One connection.</strong></div>
     <div class="node n3"><span class="ico">≋</span><div>Knowledge graph<small>QUERY &amp; DISCOVER</small></div></div>
     <div class="node n4"><span class="ico">↻</span><div>Provenance<small>TRACE &amp; AUDIT</small></div></div>
     <div class="live" id="status" role="status"><i></i><span>ONLINE</span></div>
@@ -4027,7 +4172,10 @@ requests.post("https://{host}/upload",
 </body>
 </html>
 """
-    return HTMLResponse(body, headers={"Cache-Control": "public, max-age=300"})
+    # Revalidated on every load while a maintenance banner is showing, so it
+    # disappears as soon as maintenance ends.
+    cache = "public, max-age=300" if maintenance.status()["status"] == "ok" else "no-cache"
+    return HTMLResponse(body, headers={"Cache-Control": cache})
 
 
 @mcp.custom_route("/logo.png", methods=["GET"])
@@ -4038,6 +4186,31 @@ async def _logo(request: Any) -> Any:
         return PlainTextResponse("not found\n", status_code=404)
     return FileResponse(_LOGO_PATH, media_type="image/png",
                         headers={"Cache-Control": "public, max-age=86400"})
+
+
+# Brand icons (static/): favicons, the web-app manifest and its icons, the logo.
+# Served from a fixed list built at startup, so a request path can never name any
+# other file on disk.
+_STATIC_TYPES = {".png": "image/png", ".svg": "image/svg+xml", ".ico": "image/x-icon",
+                 ".webmanifest": "application/manifest+json"}
+_STATIC_FILES = {
+    "/" + os.path.relpath(os.path.join(root, f), _STATIC_DIR).replace(os.sep, "/"):
+        os.path.join(root, f)
+    for root, _dirs, files in os.walk(_STATIC_DIR)
+    for f in files if os.path.splitext(f)[1] in _STATIC_TYPES
+}
+
+
+async def _static(request: Any) -> Any:
+    from starlette.responses import FileResponse
+
+    path = _STATIC_FILES[request.url.path]
+    return FileResponse(path, media_type=_STATIC_TYPES[os.path.splitext(path)[1]],
+                        headers={"Cache-Control": "public, max-age=86400"})
+
+
+for _static_path in _STATIC_FILES:
+    mcp.custom_route(_static_path, methods=["GET"])(_static)
 
 
 def _http_client_id(request: Any) -> str:
@@ -4107,7 +4280,23 @@ async def _healthz(request: Any) -> Any:
     """
     from starlette.responses import PlainTextResponse
 
-    return PlainTextResponse("ok\n", headers={"Cache-Control": "no-store"})
+    # Still 200 under maintenance: the load balancer must keep routing here so
+    # callers get the explanation instead of a bare proxy error. The header lets a
+    # monitor tell the two apart.
+    return PlainTextResponse("ok\n", headers={"Cache-Control": "no-store",
+                                              "X-BrainKB-Status": maintenance.status()["status"]})
+
+
+@mcp.custom_route("/status", methods=["GET"])
+async def _status(request: Any) -> Any:
+    """Public service status, for status pages, monitors and clients: 'ok',
+    'scheduled' or 'maintenance', with the operators' message and times. Discloses
+    nothing an anonymous caller could not already learn from a refused call."""
+    from starlette.responses import JSONResponse
+
+    st = maintenance.status()
+    return JSONResponse({**st, "summary": maintenance.describe(st)},
+                        headers={"Cache-Control": "no-store"})
 
 
 class _HttpGuard:
@@ -4161,7 +4350,8 @@ def _serve_http() -> None:
     connections (uvicorn answers 503 past MCP_MAX_CONNECTIONS)."""
     import uvicorn
 
-    uvicorn.run(_HttpGuard(mcp.streamable_http_app()),
+    metrics.start()  # a separate port, only with MCP_METRICS_PORT (metrics.py)
+    uvicorn.run(metrics.HttpMetrics(_HttpGuard(mcp.streamable_http_app())),
                 host=mcp.settings.host, port=mcp.settings.port,
                 log_level=mcp.settings.log_level.lower(),
                 limit_concurrency=_MAX_CONNECTIONS if _MAX_CONNECTIONS > 0 else None)
@@ -4201,6 +4391,10 @@ def _startup_warnings() -> None:
              "SERVER's filesystem, and callers can read it back out of the graph "
              "afterwards. Keep it a dedicated upload dir. Not needed for a caller's "
              "own file — that is POST /upload.")
+    mst = maintenance.status()
+    if mst["status"] != "ok":
+        warn(f"starting in maintenance ({mst['status']}): {maintenance.describe(mst)} "
+             f"End it with `python maintenance.py off` ({maintenance.state_path()}).")
     if _DEFAULT_URL.startswith("http://") and not _host_local(_DEFAULT_URL):
         warn(f"BRAINKB_URL is plaintext HTTP ({_DEFAULT_URL}) — bearer tokens will "
              "cross the network unencrypted.")

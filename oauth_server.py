@@ -313,7 +313,7 @@ body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:c
   background:var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 .card{width:100%;max-width:440px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:28px}
 .brand{display:flex;align-items:center;gap:10px;font-weight:700;margin-bottom:18px}
-.brand img{width:32px;height:32px}
+.brand img{width:auto;height:36px}
 h1{font-size:1.25rem;margin:0 0 6px}
 p{margin:0 0 14px;color:var(--muted)}
 .to{background:var(--bg);border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin:0 0 18px;font-size:.9rem;color:var(--muted)}
@@ -336,7 +336,7 @@ def _page(title: str, inner: str, status: int = 200) -> HTMLResponse:
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
         f"<title>{html.escape(title)}</title><style>{_PAGE_CSS}</style></head><body>"
-        "<main class='card'><div class='brand'><img src='/logo.png' alt=''>BrainKB</div>"
+        "<main class='card'><div class='brand'><img src='/brainkb/logo-light.png' alt='BrainKB'></div>"
         f"{inner}</main></body></html>"
     )
     return HTMLResponse(body, status_code=status, headers={

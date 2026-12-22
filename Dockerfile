@@ -25,7 +25,8 @@ RUN pip install --no-cache-dir -r requirements.txt \
 assert tuple(map(int, pip.__version__.split('.')[:3])) >= (26, 2, 2), pip.__version__; \
 assert certifi.__version__ >= '2026.10.19' and vc.__version__ >= '2026.10.19', (certifi.__version__, vc.__version__)"
 
-COPY server.py server.json qa_registry.py named_entities_qa.py resources_qa.py resource_entity_bridge_qa.py oauth_server.py brainkb_logo.png ./
+COPY server.py server.json maintenance.py metrics.py qa_registry.py named_entities_qa.py resources_qa.py resource_entity_bridge_qa.py oauth_server.py ./
+COPY static/ ./static/
 
 # Runtime defaults for the hosted remote. Override BRAINKB_URL at deploy time to
 # point at your query_service (the container's localhost is NOT your backend).
@@ -40,10 +41,12 @@ EXPOSE 8080
 # we are still root: the server runs as uid 10001 and cannot mkdir under /var/lib, so
 # without this every POST /upload fails with a permission error (and `mkdir -p` inside
 # the running container fails the same way). If you bind-mount a host directory over
-# it, that directory must also be writable by uid 10001.
+# it, that directory must also be writable by uid 10001. /var/lib/brainkb-mcp holds
+# the maintenance-mode flag (maintenance.py); compose mounts a volume there so the
+# flag survives the container being replaced during a deploy.
 RUN useradd -m -u 10001 mcp \
-    && mkdir -p /var/lib/brainkb-uploads \
-    && chown -R mcp:mcp /app /var/lib/brainkb-uploads
+    && mkdir -p /var/lib/brainkb-uploads /var/lib/brainkb-mcp \
+    && chown -R mcp:mcp /app /var/lib/brainkb-uploads /var/lib/brainkb-mcp
 USER mcp
 
 # Liveness: the MCP HTTP port accepts connections.
