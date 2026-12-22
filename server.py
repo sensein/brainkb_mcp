@@ -19,6 +19,11 @@ Configuration (env, all optional):
                     Ignored on the hosted remote unless MCP_ALLOW_SHARED_IDENTITY
                     is set, since there it would be a shared fallback identity.
 
+NeuroSchema (the brainkb_neuroschema_* tools; see neuroschema.py):
+  NEUROSCHEMA_URL            Site whose open JSON files are read (default
+                             https://neuroschema.org). Public data, no credential.
+  NEUROSCHEMA_CACHE_TTL_SEC  Seconds a file is cached before it is revalidated (600).
+
 Hardening knobs for the hosted (streamable-http) remote:
   MCP_ALLOWED_BASE_URLS    Comma-separated backends a caller may target, each
                            optionally paired with its usermanagement URL:
@@ -80,6 +85,7 @@ import anyio.to_thread
 import httpx
 import maintenance
 import metrics
+import neuroschema
 import qa_registry
 from mcp.server.fastmcp import FastMCP
 
@@ -242,6 +248,10 @@ def _busy(detail: str, status: int) -> Dict[str, Any]:
 # report or drop local auth state. qa_list reads the bundled registry, not the backend.
 _MAINT_EXEMPT = {"brainkb_status", "brainkb_set_maintenance", "brainkb_whoami",
                  "brainkb_logout", "brainkb_qa_list"}
+# The NeuroSchema tools read neuroschema.org, not the BrainKB backend, so its
+# maintenance does not concern them either.
+_MAINT_EXEMPT |= {f"brainkb_neuroschema_{t}" for t in (
+    "search", "get", "history", "overview", "connections", "contributors", "runs")}
 
 
 def _maint_refusal(what: str) -> Optional[Dict[str, Any]]:
@@ -2743,6 +2753,124 @@ def brainkb_qa_run(query_id: str, params: Optional[Dict[str, Any]] = None,
     except ValueError as e:
         return {"error": True, "status_code": 400, "detail": str(e)}
     return _run_sparql(sparql, limit, offset)
+
+
+# --------------------------------------------------------------------------- #
+# NeuroSchema (https://neuroschema.org): the catalog of neuroscience ontologies,
+# schemas and data standards, with their FAIR/quality evaluations. Public data read
+# from the site's static JSON files (neuroschema.py), so these tools need no login
+# and never touch the BrainKB backend. They share the "read" rate-limit bucket.
+# --------------------------------------------------------------------------- #
+
+def _neuroschema(fn: Any, *args: Any, **kwargs: Any) -> Any:
+    if not _rate_ok("read", _RL_READ):
+        return _rl_error("read", _RL_READ)
+    try:
+        return fn(*args, **kwargs)
+    except neuroschema.NeuroSchemaError as e:
+        return {"error": True, "status_code": e.status_code, "retryable": e.status_code != 404,
+                "detail": str(e)}
+    except Exception as e:
+        return {"error": True, "detail": f"NeuroSchema: {e}"}
+
+
+@mcp.tool()
+def brainkb_neuroschema_search(q: str = "", category: str = "", kind: str = "", grade: str = "",
+                               format: str = "", species: str = "", tag: str = "",
+                               include_legacy: bool = True, sort: str = "",
+                               limit: int = 25, offset: int = 0) -> Any:
+    """Find neuroscience ontologies, schemas, vocabularies, atlases and data
+    standards in the NeuroSchema catalog (neuroschema.org) — e.g. "which ontology
+    for mouse brain regions?", "standards for electrophysiology data". Each result
+    has its grade (A best to E), score (0-100) and FAIR points. No login needed.
+    This searches the catalog of standards, not BrainKB's knowledge graphs
+    (brainkb_search does that).
+
+    q: free text over acronym, name, description, tags, modules, maintainer,
+       formats, species; every word must match. Omit to browse with filters only.
+    category / kind / format / species / tag: filter by a value the catalog uses
+       (case-insensitive, words may be partial: category="anatomy", kind="data
+       standard", format="OWL"). brainkb_neuroschema_overview lists them all.
+    grade: A-E, or "none" for resources not evaluated yet.
+    include_legacy: false leaves out resources marked legacy.
+    sort: relevance (default with q) | score (default without) | fair | name.
+    limit (max 100) / offset page the results; `page.next_offset` continues.
+    """
+    return _neuroschema(neuroschema.search, q, category, kind, grade, format, species, tag,
+                        include_legacy, sort, limit, offset)
+
+
+@mcp.tool()
+def brainkb_neuroschema_get(resource: str, include_evidence: bool = False,
+                            include_steps: bool = True) -> Any:
+    """One NeuroSchema resource in full: description, links (homepage, repository,
+    download), license, formats, modules, tools and publications; its evaluation
+    (score, grade, FAIR points, and per criterion the points earned with the steps
+    behind each); quality checks; adopters; what it imports and what reuses it;
+    recent changes between evaluation runs.
+
+    resource: an id, acronym or name ("uberon", "CL", "Brain Imaging Data
+    Structure"). include_steps=false keeps only each criterion's score.
+    include_evidence=true adds the raw facts fetched from each source (GitHub,
+    OLS, Bioregistry, OBO dashboard, ...) and the PROV-O record; it is large."""
+    return _neuroschema(neuroschema.get, resource, include_evidence, include_steps)
+
+
+@mcp.tool()
+def brainkb_neuroschema_history(resource: str, limit: int = 25, offset: int = 0) -> Any:
+    """How one NeuroSchema resource's evaluation changed over time: score, grade,
+    version, per-criterion points and quality metrics in every archived evaluation
+    run (newest first, paged), plus what changed between runs in words."""
+    return _neuroschema(neuroschema.history, resource, limit, offset)
+
+
+@mcp.tool()
+def brainkb_neuroschema_overview() -> Any:
+    """The NeuroSchema catalog in numbers, as it is now: how many resources, the
+    grade distribution and average score, and every category, kind, format and
+    species with its count — the values brainkb_neuroschema_search filters on —
+    plus the latest evaluation run and the scoring rubric's criteria. Start here
+    when unsure what the catalog covers; it grows as people contribute."""
+    return _neuroschema(neuroschema.overview)
+
+
+@mcp.tool()
+def brainkb_neuroschema_connections(resource: str = "", layer: str = "", scope: str = "",
+                                    limit: int = 25, offset: int = 0) -> Any:
+    """How standards connect, from NeuroSchema's ecosystem graph: which standards,
+    ontologies, archives and formats a resource is linked to, each link in words
+    ("DANDI accepts data in NWB") with its source — the BBQS data standards paper
+    (with its evidence) or NeuroSchema's own evaluation (imports, term reuse).
+    Covers resources that are only in the paper, not the catalog, too.
+
+    resource: an id, acronym or name ("bids", "NWB"). Omit for the graph in
+       numbers and its most connected resources.
+    layer: only resources of this layer, by words of its label ("ontologies",
+       "archives", "formats"); the no-argument call lists the layers.
+    scope: bridge (between research communities) | within | shared.
+    Bridges come first; limit/offset page the list."""
+    return _neuroschema(neuroschema.connections, resource, layer, scope, limit, offset)
+
+
+@mcp.tool()
+def brainkb_neuroschema_contributors(person: str = "", resource: str = "",
+                                     limit: int = 25, offset: int = 0) -> Any:
+    """Who added and updated NeuroSchema catalog records (contributor credit).
+    No arguments: everyone credited, most contributions first. person: a GitHub
+    login, ORCID iD or name — what they added and updated. resource: who is
+    credited on that resource's record (with dates and the pull request), and who
+    maintains the resource. Credit is for the catalog record, not authorship of
+    the standard."""
+    return _neuroschema(neuroschema.contributors, person, resource, limit, offset)
+
+
+@mcp.tool()
+def brainkb_neuroschema_runs(run_id: str = "", limit: int = 25, offset: int = 0) -> Any:
+    """NeuroSchema's archived evaluation runs. No run_id: the runs, newest first
+    (when, full or partial, how many resources, evaluator and rubric version, the
+    sources queried). With run_id: the resources that run evaluated, with the
+    score, grade and version each got."""
+    return _neuroschema(neuroschema.runs, run_id, limit, offset)
 
 
 # --------------------------------------------------------------------------- #

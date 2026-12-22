@@ -113,6 +113,35 @@ which pair holds both halves. Offline check against Turtle exports:
 `test_qa_queries.py` (see [guide.md](guide.md)). Example questions to ask, and
 which query each one routes to: [resource_entity_bridge_questions.md](resource_entity_bridge_questions.md).
 
+### NeuroSchema (standards catalog)
+[NeuroSchema](https://neuroschema.org) catalogs neuroscience ontologies, schemas, vocabularies, atlases and data standards, and scores each one (0–100, grades A–E) on FAIR principles, ontology quality, maintenance and adoption. These tools answer "which standard should I use, and how good is it?"; they do not query BrainKB's graphs.
+
+| Tool | What it does |
+|------|--------------|
+| `brainkb_neuroschema_overview()` | The catalog in numbers: resources, grades, and every category, kind, format and species with its count (the values `search` filters on), the latest evaluation run and the rubric's criteria |
+| `brainkb_neuroschema_search(q?, category?, kind?, grade?, format?, species?, tag?, include_legacy?, sort?, limit?, offset?)` | Find resources by free text (every word must match) and filters; each result has its grade, score and FAIR points |
+| `brainkb_neuroschema_get(resource, include_evidence?, include_steps?)` | One resource in full, by id, acronym or name: links, license, modules, tools, the evaluation per criterion with the steps behind each point, quality checks, adopters, imports and reuse, recent changes. `include_evidence` adds the raw facts from each source and the PROV-O record |
+| `brainkb_neuroschema_history(resource, limit?, offset?)` | Its score, grade, version and metrics in every archived evaluation run, and what changed between runs |
+| `brainkb_neuroschema_connections(resource?, layer?, scope?, limit?, offset?)` | The ecosystem graph: what a resource is linked to ("DANDI accepts data in NWB"), with each link's source and evidence, bridges between communities first. No `resource`: the graph in numbers and its most connected resources |
+| `brainkb_neuroschema_contributors(person?, resource?, limit?, offset?)` | Who added and updated catalog records |
+| `brainkb_neuroschema_runs(run_id?, limit?, offset?)` | Archived evaluation runs; with `run_id`, what that run evaluated |
+
+No login, and nothing is sent to the BrainKB backend: NeuroSchema has no query API, so [neuroschema.py](neuroschema.py) reads the open JSON files the site publishes ([neuroschema.org/api-docs](https://neuroschema.org/api-docs/)). The catalog grows with contributions, and the tools are built for that:
+
+- Search runs over the site's compact `search-index.json`; a full record is fetched one resource at a time (`/o/<id>/entry.json`) and kept in a bounded cache. The whole `catalog.json` is never downloaded.
+- Categories, kinds, formats and species are read from the data, not listed in the code, so new ones appear without a release. Filters match case-insensitively on words (`category="anatomy"`, `kind="data standard"`).
+- Every list is paged (`limit` ≤ 100, `page.next_offset`).
+- Files are cached for `NEUROSCHEMA_CACHE_TTL_SEC` and then revalidated with `If-None-Match`, so an unchanged file costs a `304`. If the site cannot be reached, the last copy is returned with a `stale` note.
+
+| Env | Default | |
+|-----|---------|---|
+| `NEUROSCHEMA_URL` | `https://neuroschema.org` | Site to read. Set by the deployment only; callers cannot change it |
+| `NEUROSCHEMA_CACHE_TTL_SEC` | `600` | Seconds before a cached file is revalidated |
+| `NEUROSCHEMA_ENTRY_CACHE` | `256` | Full records and run snapshots kept in memory |
+| `NEUROSCHEMA_MAX_FILE_BYTES` | `50000000` | Largest file accepted |
+
+The container needs outbound HTTPS to `neuroschema.org`. The tools count against the `read` rate-limit bucket and keep answering during BrainKB maintenance. Offline test: `pytest test_neuroschema.py`.
+
 ### Authorization / RBAC (query_service)
 | Tool | What it does |
 |------|--------------|
